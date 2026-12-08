@@ -1,4 +1,5 @@
 from fastapi import FastAPI
+from fastapi.staticfiles import StaticFiles
 
 from app.routers.categories import router as categories_router
 from app.routers.products import router as products_router
@@ -12,6 +13,9 @@ app = FastAPI(
     title="FastAPI Интернет-магазин",
     version="0.1.0"
 )
+
+# Монтирование подприложения для обслуживания статических файлов
+app.mount("/media", StaticFiles(directory="media"), name="media")
 
 # Подключаем маршруты категорий
 app.include_router(categories_router)

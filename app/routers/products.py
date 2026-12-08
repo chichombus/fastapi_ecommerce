@@ -1,6 +1,5 @@
-from fastapi import APIRouter, Depends, HTTPException, status, Query
+from fastapi import APIRouter, Depends, HTTPException, status, Query, File, UploadFile
 from sqlalchemy import select, update, func, desc
-from sqlalchemy.orm import Session
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.models.products import Product as ProductModel
@@ -9,7 +8,8 @@ from app.models.users import User as UserModel
 from app.models.reviews import Review as ReviewModel
 from app.auth import get_current_seller
 from app.schemas import ProductCreate, Product as ProductSchema, ProductList, ProductRequest, Review as ReviewSchema
-from app.db_depends import get_db, get_async_db
+from app.services.product_image import save_product_image, remove_product_image
+from app.db_depends import get_async_db
 from app.enums import ProductSortField
 
 # Создаем маршрутизаторв для товаров
@@ -17,7 +17,6 @@ router = APIRouter(
     prefix="/products",
     tags=["products"]
 )
-
 
 @router.get("/", response_model=ProductList)
 async def get_all_products(
@@ -181,7 +180,8 @@ async def get_review_by_product(product_id: int, db: AsyncSession = Depends(get_
 
 @router.post("/", response_model=ProductSchema, status_code=status.HTTP_201_CREATED)
 async def create_product(
-    product: ProductCreate,
+    product: ProductCreate = Depends(ProductCreate.as_form),
+    image: UploadFile | None = File(None),
     db: AsyncSession = Depends(get_async_db),
     current_user: UserModel = Depends(get_current_seller)
 ):
@@ -194,8 +194,15 @@ async def create_product(
     if not category:
         raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="Category not found or inactive")
 
+    # Сохранение изображения, если есть
+    image_url = await save_product_image(image) if image else None
+
     # Создание нового товара
-    db_product = ProductModel(**product.model_dump(), seller_id=current_user.id)
+    db_product = ProductModel(
+        **product.model_dump(),
+        seller_id=current_user.id,
+        image_url=image_url
+    )
     db.add(db_product)
     await db.commit()
     await db.refresh(db_product)
@@ -204,7 +211,8 @@ async def create_product(
 @router.put("/{product_id}", response_model=ProductSchema)
 async def update_product(
     product_id: int,
-    payload: ProductCreate,
+    payload: ProductCreate = Depends(ProductCreate.as_form),
+    image: UploadFile | None = File(None),
     db: AsyncSession = Depends(get_async_db),
     current_user: UserModel = Depends(get_current_seller)
 ):
@@ -218,11 +226,17 @@ async def update_product(
                                 ProductModel.is_active.is_(True)))
     ).first()
     if not product:
-        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Product not found or inactive")
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail="Product not found or inactive"
+        )
 
     # Проверка принадлежности товара к продавцу
     if product.seller_id != current_user.id:
-        raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="You can only update your own products")
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="You can only update your own products"
+        )
 
     # Проверка существования категории
     category = (
@@ -231,7 +245,10 @@ async def update_product(
                                 CategoryModel.is_active.is_(True)))
     ).first()
     if not category:
-        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="Category not found or inactive")
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="Category not found or inactive"
+        )
 
     # Обновление товара
     await db.execute(
@@ -239,6 +256,11 @@ async def update_product(
         .where(ProductModel.id == product_id)
         .values(**payload.model_dump(), updated_at=func.now())
     )
+
+    if image:
+        remove_product_image(product.image_url)
+        product.image_url = await save_product_image(image)
+
     await db.commit()
     await db.refresh(product)
     return product
@@ -265,11 +287,13 @@ async def delete_product(
     if product.seller_id != current_user.id:
         raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="You can only delete your own products")
 
+    remove_product_image(product.image_url)
+
     # Логическое удаление товара (устанавление is_active=False)
     await db.execute(
         update(ProductModel)
         .where(ProductModel.id == product_id)
-        .values(is_active=False)
+        .values(image_url=None, is_active=False)
     )
     await db.commit()
     await db.refresh(product)
